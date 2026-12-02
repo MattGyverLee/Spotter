@@ -56,6 +56,37 @@ pub fn remember(list: &mut Vec<String>, value: &str) {
     list.truncate(HISTORY);
 }
 
+/// `C:\` and `c:` name the same folder in a `Look in` list.
+fn same_folder(a: &str, b: &str) -> bool {
+    let t = |s: &str| s.trim().trim_end_matches(['\\', '/']).to_lowercase();
+    t(a) == t(b)
+}
+
+fn folders(look_in: &str) -> impl Iterator<Item = &str> {
+    look_in.split(';').map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Whether `look_in` (folders separated by `;`) lists `folder`.
+pub fn lists(look_in: &str, folder: &str) -> bool {
+    folders(look_in).any(|f| same_folder(f, folder))
+}
+
+/// `look_in` with each of `add` appended unless it is already listed.
+pub fn with_folders(look_in: &str, add: &[String]) -> String {
+    let mut v: Vec<String> = folders(look_in).map(String::from).collect();
+    for a in add {
+        if !v.iter().any(|f| same_folder(f, a)) {
+            v.push(a.clone());
+        }
+    }
+    v.join(";")
+}
+
+/// `look_in` without `folder`.
+pub fn without_folder(look_in: &str, folder: &str) -> String {
+    folders(look_in).filter(|f| !same_folder(f, folder)).collect::<Vec<_>>().join(";")
+}
+
 fn path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Spotter").join("settings.toml"))
 }
@@ -73,5 +104,19 @@ impl Settings {
         if let Ok(s) = toml::to_string(self) {
             let _ = std::fs::write(p, s);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn look_in_lists() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(lists(r"C:\;D:\Github", "c:"));
+        assert!(!lists(r"C:\Users", r"C:\"));
+        assert_eq!(with_folders(r"C:\; ", &s(&["c:", r"D:\"])), r"C:\;D:\");
+        assert_eq!(without_folder(r"C:\;D:\;E:\", r"d:\"), r"C:\;E:\");
     }
 }

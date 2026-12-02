@@ -3,13 +3,14 @@
 
 mod icons;
 
-use eframe::egui::{self, Align, Color32, Key, Layout, RichText, Sense, Vec2};
+use eframe::egui::containers::menu::{MenuButton, MenuConfig};
+use eframe::egui::{self, Align, Color32, Key, Layout, PopupCloseBehavior, RichText, Sense, Vec2};
 use egui_extras::{Column, TableBuilder};
 use spotter::drives;
 use spotter::fmt::{self, count};
 use spotter::ignore::{IgnoreList, DEFAULT_RULES};
 use spotter::search::{self, Hit, NameMatcher, Progress, Query};
-use spotter::settings::{remember, Settings};
+use spotter::settings::{self, remember, Settings};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -88,13 +89,6 @@ fn reveal(path: &Path) {
     let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
 }
 
-/// (label, value) choices offered under Look in: all local drives, then each drive.
-fn drive_choices(list: &[drives::Drive]) -> Vec<(String, String)> {
-    let local = drives::local_roots(list);
-    let mut v = vec![(format!("Local drives  ({local})"), local)];
-    v.extend(list.iter().map(|d| (d.describe(), d.root.clone())));
-    v
-}
 
 struct App {
     s: Settings,
@@ -123,8 +117,10 @@ struct App {
     selected: Option<usize>,
     hit_lines: Option<(PathBuf, Vec<(usize, String)>)>,
     title: String,
-    /// (label, value) choices offered under Look in, read once at startup.
-    drives: Vec<(String, String)>,
+    /// Drives offered under Look in, read once at startup.
+    drives: Vec<drives::Drive>,
+    /// Open the folder dialog after this frame; true adds the folders to Look in instead of replacing it.
+    browse: Option<bool>,
     /// Search on the first frame (a name was given on the command line).
     start_now: bool,
     icons: icons::Icons,
@@ -166,7 +162,8 @@ impl App {
             selected: None,
             hit_lines: None,
             title: String::new(),
-            drives: drive_choices(&list),
+            drives: list,
+            browse: None,
             start_now: args.len() >= 2,
             icons: icons::Icons::new(),
         }
@@ -330,21 +327,26 @@ impl App {
             label(ui, "File name:");
             let r = ui.add(egui::TextEdit::singleline(&mut self.s.name).desired_width(field_w).hint_text("e.g. report  or  *.rs;*.toml"));
             submit(&r, ui);
-            history(ui, "name_hist", &mut self.s.name, &self.s.name_history, &[]);
+            history(ui, "name_hist", &mut self.s.name, &self.s.name_history);
             ui.toggle_value(&mut self.s.name_case, "Aa").on_hover_text("Match case");
         });
         ui.horizontal(|ui| {
             label(ui, "Containing text:");
             let r = ui.add(egui::TextEdit::singleline(&mut self.s.text).desired_width(field_w).hint_text("leave empty to search names only"));
             submit(&r, ui);
-            history(ui, "text_hist", &mut self.s.text, &self.s.text_history, &[]);
+            history(ui, "text_hist", &mut self.s.text, &self.s.text_history);
             ui.toggle_value(&mut self.s.text_case, "Aa").on_hover_text("Match case");
         });
         ui.horizontal(|ui| {
             label(ui, "Look in:");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.s.look_in).desired_width(field_w).hint_text(r"D:\Github;C:\Users  (separate folders with ;)"));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.s.look_in).desired_width(field_w - 150.0).hint_text(r"D:\Github;C:\Users  (separate folders with ;)"));
             submit(&r, ui);
-            history(ui, "look_hist", &mut self.s.look_in, &self.s.look_in_history, &self.drives);
+            history(ui, "look_hist", &mut self.s.look_in, &self.s.look_in_history);
+            if ui.button("Folders...").on_hover_text("Choose one or more folders (Ctrl+click or Shift+click to pick several).\nHold Ctrl to add them to Look in instead of replacing it.").clicked() {
+                self.browse = Some(ui.input(|i| i.modifiers.command));
+            }
+            let keep_open = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+            MenuButton::new("Drives").config(keep_open).ui(ui, |ui| self.drive_menu(ui)).0.on_hover_text("Tick the drives to search");
             ui.checkbox(&mut self.s.subfolders, "Subfolders");
             ui.checkbox(&mut self.s.skip_ignored, "Skip ignored folders").on_hover_text("node_modules, site-packages, .git, build output, WinSxS ... (edit the list on the Options tab)");
         });
@@ -370,6 +372,43 @@ impl App {
             submit(&r, ui);
         });
         enter
+    }
+
+    /// A tick box per drive; ticking one adds it to Look in, unticking removes it.
+    fn drive_menu(&mut self, ui: &mut egui::Ui) {
+        let local = drives::local_roots(&self.drives);
+        ui.horizontal(|ui| {
+            if ui.button("Local drives").on_hover_text(format!("{local}\n(not network or cloud drives)")).clicked() {
+                self.s.look_in = local.clone();
+            }
+            if ui.button("Clear").clicked() {
+                self.s.look_in.clear();
+            }
+        });
+        ui.separator();
+        for d in &self.drives {
+            let mut on = settings::lists(&self.s.look_in, &d.root);
+            let r = ui.checkbox(&mut on, d.describe());
+            let r = match d.kind {
+                drives::Kind::Cloud => r.on_hover_text("Online-only files are matched by name but never downloaded"),
+                drives::Kind::Network => r.on_hover_text("A disconnected network drive can stall the search"),
+                _ => r,
+            };
+            if r.changed() {
+                self.s.look_in = if on { settings::with_folders(&self.s.look_in, &[d.root.clone()]) } else { settings::without_folder(&self.s.look_in, &d.root) };
+            }
+        }
+    }
+
+    /// The Windows folder dialog, which can pick several folders at once.
+    fn pick_folders(&mut self, frame: &eframe::Frame, add: bool) {
+        let mut dialog = rfd::FileDialog::new().set_title("Look in").set_parent(frame);
+        if let Some(first) = self.s.look_in.split(';').map(str::trim).find(|f| !f.is_empty() && Path::new(f).is_dir()) {
+            dialog = dialog.set_directory(first);
+        }
+        let Some(picked) = dialog.pick_folders() else { return };
+        let picked: Vec<String> = picked.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        self.s.look_in = settings::with_folders(if add { &self.s.look_in } else { "" }, &picked);
     }
 
     fn options_tab(&mut self, ui: &mut egui::Ui) {
@@ -411,6 +450,8 @@ impl App {
         };
         let text_h = egui::TextStyle::Body.resolve(ui.style()).size + 6.0;
         let ctx = ui.ctx().clone();
+        // Selectable labels take clicks for text selection, so a double- or right-click on a name would never reach the row.
+        ui.style_mut().interaction.selectable_labels = false;
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
@@ -718,25 +759,16 @@ fn file_icon(ui: &mut egui::Ui, is_dir: bool) {
     }
 }
 
-/// Drop-down of `extra` (label, value) choices and earlier values for a text field.
-fn history(ui: &mut egui::Ui, id: &str, value: &mut String, past: &[String], extra: &[(String, String)]) {
+/// Drop-down of earlier values for a text field.
+fn history(ui: &mut egui::Ui, id: &str, value: &mut String, past: &[String]) {
     ui.push_id(id, |ui| {
-        ui.add_enabled_ui(!past.is_empty() || !extra.is_empty(), |ui| {
+        ui.add_enabled_ui(!past.is_empty(), |ui| {
             ui.menu_button("v", |ui| {
-                let mut pick = |ui: &mut egui::Ui, label: &str, v: &str| {
-                    if ui.button(label).clicked() {
-                        *value = v.to_string();
+                for v in past {
+                    if ui.button(v).clicked() {
+                        *value = v.clone();
                         ui.close();
                     }
-                };
-                for (label, v) in extra {
-                    pick(ui, label, v);
-                }
-                if !extra.is_empty() && !past.is_empty() {
-                    ui.separator();
-                }
-                for v in past {
-                    pick(ui, v, v);
                 }
             })
             .response
@@ -746,7 +778,7 @@ fn history(ui: &mut egui::Ui, id: &str, value: &mut String, past: &[String], ext
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if std::mem::take(&mut self.start_now) {
             self.start(&ctx);
@@ -766,6 +798,9 @@ impl eframe::App for App {
             self.form(ui);
             ui.add_space(4.0);
         });
+        if let Some(add) = self.browse.take() {
+            self.pick_folders(frame, add);
+        }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::right("side").resizable(true).default_size(440.0).min_size(260.0).show(ui, |ui| self.side_panel(ui));
         egui::CentralPanel::default().show(ui, |ui| {

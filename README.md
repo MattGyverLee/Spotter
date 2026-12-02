@@ -6,8 +6,10 @@ system-managed folders (`WinSxS`, `Installer`, `DriverStore` ...).
 
 - **Search** by file name (`report`, or wildcards `*.rs;*.toml`), text inside files, size and modified date
   (`2026-08-23`, or relative: `7d`, `3m`, `today`). **Aa** makes a field case-sensitive.
-- **Look in** one or more folders separated by `;`. The drop-down offers **Local drives**, which is the default:
-  every fixed drive except network drives and cloud drives such as Google Drive.
+- **Look in** one or more folders separated by `;`. **Folders...** opens the Windows folder dialog, where you can
+  pick several folders at once (hold Ctrl when clicking it to add them to the list instead of replacing it).
+  **Drives** has a tick box per drive, plus **Local drives**, which is the default: every fixed drive except
+  network drives and cloud drives such as Google Drive.
 - **Results**: click a column header to sort; double-click or Enter opens; right-click to show in Explorer
   or copy paths; Ctrl+C copies the selected path. The **Hits** tab shows the matching lines of the selected file.
 - **Summary** shows what was checked and which skip rules fired and how often, so you can always see why
